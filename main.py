@@ -14,7 +14,7 @@ MAX_TOTAL_SECONDS = int(os.getenv('MAX_TOTAL_SECONDS', '300'))
 MAX_SOURCE_SECONDS = int(os.getenv('MAX_SOURCE_SECONDS', '900'))
 JOB_TTL = int(os.getenv('JOB_TTL_SECONDS', '1800'))
 
-app = FastAPI(title='ClipKilat AI Video Engine', version='0.5.2')
+app = FastAPI(title='ClipKilat AI Video Engine', version='1.0.0')
 allowed = os.getenv('CORS_ORIGINS', '*').split(',')
 app.add_middleware(CORSMiddleware, allow_origins=allowed, allow_credentials=False, allow_methods=['GET','POST','OPTIONS'], allow_headers=['*'])
 
@@ -166,7 +166,7 @@ async def analyze_video(video: UploadFile = File(...), language: str = Form('id'
                 if w and b>a: words.append({'start':a,'end':b,'word':w})
             except Exception: pass
         suggestions=rank_highlights(clean,clip_seconds,duration)
-        return {'ok':True,'version':'0.5.2','text':payload.get('text',''),'language':payload.get('language',language),'duration':duration,'segments':clean,'words':words,'suggestions':suggestions,'note':'Skor adalah pemeringkatan berbantuan transkrip, bukan prediksi viral.'}
+        return {'ok':True,'version':'1.0.0','text':payload.get('text',''),'language':payload.get('language',language),'duration':duration,'segments':clean,'words':words,'suggestions':suggestions,'note':'Skor adalah pemeringkatan berbantuan transkrip, bukan prediksi viral.'}
     except HTTPException: raise
     except httpx.TimeoutException: raise HTTPException(504,'Transkripsi melewati batas waktu. Coba video lebih pendek.')
     except Exception as e: raise HTTPException(500,'Analisis gagal: '+str(e)[:500])
@@ -290,11 +290,11 @@ def process_job(job_id: str, source: Path, clips: list, ratio: str, work: Path, 
 
 
 @app.get('/')
-def root(): return {'name':'ClipKilat AI Video Engine','version':'0.5.2','status':'ok'}
+def root(): return {'name':'ClipKilat AI Video Engine','version':'1.0.0','status':'ok'}
 
 @app.get('/health')
 def health():
-    return {'ok': True, 'version':'0.5.2', 'ffmpeg': shutil.which('ffmpeg') is not None, 'ffprobe': shutil.which('ffprobe') is not None,
+    return {'ok': True, 'version':'1.0.0', 'ffmpeg': shutil.which('ffmpeg') is not None, 'ffprobe': shutil.which('ffprobe') is not None,
             'limits': {'upload_mb': MAX_UPLOAD//(1024*1024), 'clips': MAX_CLIPS, 'total_clip_seconds': MAX_TOTAL_SECONDS, 'source_seconds': MAX_SOURCE_SECONDS}}
 
 @app.post('/api/jobs')
