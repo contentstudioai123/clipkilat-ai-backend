@@ -14,7 +14,7 @@ MAX_TOTAL_SECONDS = int(os.getenv('MAX_TOTAL_SECONDS', '300'))
 MAX_SOURCE_SECONDS = int(os.getenv('MAX_SOURCE_SECONDS', '900'))
 JOB_TTL = int(os.getenv('JOB_TTL_SECONDS', '1800'))
 
-app = FastAPI(title='ClipKilat AI Video Engine', version='1.0.0')
+app = FastAPI(title='ClipKilat AI Video Engine', version='1.0.1')
 allowed = os.getenv('CORS_ORIGINS', '*').split(',')
 app.add_middleware(CORSMiddleware, allow_origins=allowed, allow_credentials=False, allow_methods=['GET','POST','OPTIONS'], allow_headers=['*'])
 
@@ -166,7 +166,7 @@ async def analyze_video(video: UploadFile = File(...), language: str = Form('id'
                 if w and b>a: words.append({'start':a,'end':b,'word':w})
             except Exception: pass
         suggestions=rank_highlights(clean,clip_seconds,duration)
-        return {'ok':True,'version':'1.0.0','text':payload.get('text',''),'language':payload.get('language',language),'duration':duration,'segments':clean,'words':words,'suggestions':suggestions,'note':'Skor adalah pemeringkatan berbantuan transkrip, bukan prediksi viral.'}
+        return {'ok':True,'version':'1.0.1','text':payload.get('text',''),'language':payload.get('language',language),'duration':duration,'segments':clean,'words':words,'suggestions':suggestions,'note':'Skor adalah pemeringkatan berbantuan transkrip, bukan prediksi viral.'}
     except HTTPException: raise
     except httpx.TimeoutException: raise HTTPException(504,'Transkripsi melewati batas waktu. Coba video lebih pendek.')
     except Exception as e: raise HTTPException(500,'Analisis gagal: '+str(e)[:500])
@@ -178,16 +178,17 @@ def ass_time(seconds: float) -> str:
     return f'{h}:{m:02d}:{sec:02d}.{cs%100:02d}'
 
 
-def make_karaoke_ass(segments: list, words: list, offset: float, limit: float, size: str, position: str, color: str) -> str:
-    font_size={'small':26,'medium':32,'large':39}.get(size,32)
+def make_karaoke_ass(segments: list, words: list, offset: float, limit: float, size: str, position: str, color: str, frame_width: int = 720, frame_height: int = 1280) -> str:
+    base_size={'small':24,'medium':32,'large':46}.get(size,32)
+    font_size=max(12, round(base_size * frame_width / 720))
     alignment={'bottom':2,'middle':5,'top':8}.get(position,2)
-    margin_v={'bottom':80,'middle':0,'top':80}.get(position,80)
+    margin_v={'bottom':round(frame_height*.10),'middle':0,'top':round(frame_height*.10)}.get(position,round(frame_height*.10))
     colors={'white':'&H00FFFFFF','yellow':'&H0000FFFF','cyan':'&H00FFFF00','pink':'&H00FF66FF'}
-    highlight=colors.get(color,'&H0000FFFF')
-    lines=['[Script Info]','ScriptType: v4.00+','PlayResX: 720','PlayResY: 1280','ScaledBorderAndShadow: yes','',
+    highlight=colors.get(color,'&H00FFFFFF')
+    lines=['[Script Info]','ScriptType: v4.00+','PlayResX: '+str(frame_width),'PlayResY: '+str(frame_height),'ScaledBorderAndShadow: yes','',
            '[V4+ Styles]',
            'Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding',
-           f'Style: Default,DejaVu Sans,{font_size},{highlight},&H00FFFFFF,&H00000000,&H64000000,-1,0,1,3,1,{alignment},36,36,{margin_v},1','',
+           f'Style: Default,DejaVu Sans,{font_size},&H00FFFFFF,{highlight},&H00000000,&H64000000,-1,0,1,{max(2,round(frame_width/240))},{max(1,round(frame_width/720))},{alignment},{round(frame_width*.05)},{round(frame_width*.05)},{margin_v},1','',
            '[Events]','Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text']
     for seg in segments:
         a=float(seg.get('start',0)); b=float(seg.get('end',0))
@@ -217,7 +218,7 @@ def make_karaoke_ass(segments: list, words: list, offset: float, limit: float, s
     return '\n'.join(lines)+'\n'
 
 
-def subtitle_force_style(style: str, size: str, position: str, color: str) -> str:
+def subtitle_force_style(style: str, size: str, position: str, color: str, frame_width: int = 720, frame_height: int = 1280) -> str:
     presets = {
         'karaoke': {'FontName':'DejaVu Sans','Bold':'1','Outline':'3','Shadow':'1','BorderStyle':'1'},
         'tiktok': {'FontName':'DejaVu Sans','Bold':'1','Outline':'3','Shadow':'1','BorderStyle':'1'},
@@ -228,16 +229,25 @@ def subtitle_force_style(style: str, size: str, position: str, color: str) -> st
         'classic': {'FontName':'DejaVu Sans','Bold':'0','Outline':'2','Shadow':'0','BorderStyle':'1'},
         'compact': {'FontName':'DejaVu Sans','Bold':'1','Outline':'2','Shadow':'1','BorderStyle':'1'}
     }
-    sizes = {'small':15, 'medium':19, 'large':23}
-    positions = {'bottom':(2,70), 'middle':(5,0), 'top':(8,70)}
+    base_sizes = {'small':24, 'medium':32, 'large':46}
+    alignments = {'bottom':(2, round(frame_height*.10)), 'middle':(5,0), 'top':(8,round(frame_height*.10))}
     colors = {'white':'&H00FFFFFF', 'yellow':'&H0000FFFF', 'cyan':'&H00FFFF00', 'pink':'&H00FF66FF'}
     if style not in presets: style='minimal'
-    if size not in sizes: size='medium'
-    if position not in positions: position='bottom'
+    if size not in base_sizes: size='medium'
+    if position not in alignments: position='bottom'
     if color not in colors: color='white'
     values = dict(presets[style])
-    values.update({'FontSize':str(sizes[size]), 'PrimaryColour':colors[color], 'OutlineColour':values.get('OutlineColour','&H00000000'), 'Alignment':str(positions[position][0]), 'MarginV':str(positions[position][1])})
+    values.update({'FontSize':str(max(12,round(base_sizes[size]*frame_width/720))), 'PrimaryColour':colors[color], 'OutlineColour':values.get('OutlineColour','&H00000000'), 'Alignment':str(alignments[position][0]), 'MarginV':str(alignments[position][1])})
     return ','.join(f'{k}={v}' for k,v in values.items())
+
+
+def output_dimensions(width: int, height: int, ratio: str):
+    if ratio == 'vertical': return 720, 1280
+    if ratio == 'square': return 720, 720
+    out_width=min(1280, width)
+    out_height=max(2, int(round(height*out_width/width)))
+    if out_height % 2: out_height -= 1
+    return out_width, out_height
 
 
 def process_job(job_id: str, source: Path, clips: list, ratio: str, work: Path, subtitles: list = None, burn_subtitles: bool = False, subtitle_style: str = 'minimal', subtitle_size: str = 'medium', subtitle_position: str = 'bottom', subtitle_color: str = 'white', subtitle_words: list = None):
@@ -245,6 +255,7 @@ def process_job(job_id: str, source: Path, clips: list, ratio: str, work: Path, 
     try:
         with lock: jobs[job_id]['status'] = 'processing'; jobs[job_id]['message'] = 'Menyiapkan FFmpeg…'
         duration, width, height = probe_media(source)
+        frame_width, frame_height = output_dimensions(width, height, ratio)
         if duration > MAX_SOURCE_SECONDS:
             raise RuntimeError(f'Video sumber terlalu panjang. Batas versi hemat: {MAX_SOURCE_SECONDS // 60} menit.')
         if width * height > 2560 * 1440 or max(width, height) > 2560:
@@ -265,10 +276,10 @@ def process_job(job_id: str, source: Path, clips: list, ratio: str, work: Path, 
                 render_subtitle_path = subtitle_path
                 if subtitle_style == 'karaoke' and subtitle_words:
                     render_subtitle_path = work / f'clipkilat-{i:02d}.ass'
-                    render_subtitle_path.write_text(make_karaoke_ass(subtitles, subtitle_words, start, end, subtitle_size, subtitle_position, subtitle_color), encoding='utf-8')
+                    render_subtitle_path.write_text(make_karaoke_ass(subtitles, subtitle_words, start, end, subtitle_size, subtitle_position, subtitle_color, frame_width, frame_height), encoding='utf-8')
                     vf += f",subtitles={render_subtitle_path}"
                 else:
-                    vf += f",subtitles={render_subtitle_path}:force_style='{subtitle_force_style(subtitle_style, subtitle_size, subtitle_position, subtitle_color)}'"
+                    vf += f",subtitles={render_subtitle_path}:force_style='{subtitle_force_style(subtitle_style, subtitle_size, subtitle_position, subtitle_color, frame_width, frame_height)}'"
             args = ['ffmpeg','-hide_banner','-loglevel','error','-y','-ss',f'{start:.3f}','-i',str(source),'-t',f'{(end-start):.3f}','-map','0:v:0','-map','0:a?','-vf',vf,'-c:v','libx264','-preset','veryfast','-threads','1','-crf','23','-pix_fmt','yuv420p','-c:a','aac','-b:a','128k','-movflags','+faststart','-avoid_negative_ts','make_zero',str(out)]
             run_cmd(args, timeout=max(180, int((end-start)*20)))
             if not out.exists() or out.stat().st_size < 2048:
@@ -290,11 +301,11 @@ def process_job(job_id: str, source: Path, clips: list, ratio: str, work: Path, 
 
 
 @app.get('/')
-def root(): return {'name':'ClipKilat AI Video Engine','version':'1.0.0','status':'ok'}
+def root(): return {'name':'ClipKilat AI Video Engine','version':'1.0.1','status':'ok'}
 
 @app.get('/health')
 def health():
-    return {'ok': True, 'version':'1.0.0', 'ffmpeg': shutil.which('ffmpeg') is not None, 'ffprobe': shutil.which('ffprobe') is not None,
+    return {'ok': True, 'version':'1.0.1', 'ffmpeg': shutil.which('ffmpeg') is not None, 'ffprobe': shutil.which('ffprobe') is not None,
             'limits': {'upload_mb': MAX_UPLOAD//(1024*1024), 'clips': MAX_CLIPS, 'total_clip_seconds': MAX_TOTAL_SECONDS, 'source_seconds': MAX_SOURCE_SECONDS}}
 
 @app.post('/api/jobs')
