@@ -1,4 +1,4 @@
-import os, re, json, time, uuid, shutil, zipfile, tempfile, subprocess, threading, html, httpx
+import os, re, json, time, uuid, shutil, zipfile, tempfile, subprocess, threading, html, httpx, asyncio
 from pathlib import Path
 from typing import List
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks, Request
@@ -14,7 +14,7 @@ MAX_TOTAL_SECONDS = int(os.getenv('MAX_TOTAL_SECONDS', '300'))
 MAX_SOURCE_SECONDS = int(os.getenv('MAX_SOURCE_SECONDS', '900'))
 JOB_TTL = int(os.getenv('JOB_TTL_SECONDS', '1800'))
 
-app = FastAPI(title='ClipKilat AI Video Engine', version='0.5.1')
+app = FastAPI(title='ClipKilat AI Video Engine', version='0.5.2')
 allowed = os.getenv('CORS_ORIGINS', '*').split(',')
 app.add_middleware(CORSMiddleware, allow_origins=allowed, allow_credentials=False, allow_methods=['GET','POST','OPTIONS'], allow_headers=['*'])
 
@@ -128,11 +128,29 @@ async def analyze_video(video: UploadFile = File(...), language: str = Form('id'
         run_cmd(['ffmpeg','-hide_banner','-loglevel','error','-y','-i',str(source),'-vn','-ac','1','-ar','16000','-b:a','48k',str(audio)],timeout=180)
         if not audio.exists() or audio.stat().st_size==0: raise HTTPException(400,'Audio tidak ditemukan pada video ini.')
         if audio.stat().st_size>25*1024*1024: raise HTTPException(413,'Audio hasil ekstraksi melebihi batas 25 MB API transkripsi. Gunakan video lebih pendek.')
-        data=[('model','whisper-large-v3-turbo'),('response_format','verbose_json'),('temperature','0'),('timestamp_granularities[]','segment'),('timestamp_granularities[]','word')]
-        if language!='auto': data.append(('language',language))
-        async with httpx.AsyncClient(timeout=180) as client:
-            with audio.open('rb') as af:
-                response=await client.post('https://api.groq.com/openai/v1/audio/transcriptions',headers={'Authorization':f'Bearer {api_key}'},data=data,files={'file':('clipkilat-audio.mp3',af,'audio/mpeg')})
+        data = {
+            'model': 'whisper-large-v3-turbo',
+            'response_format': 'verbose_json',
+            'temperature': '0',
+            'timestamp_granularities[]': ['segment', 'word']
+        }
+        if language != 'auto':
+            data['language'] = language
+        # HTTPX AsyncClient expects an async request-body stream. Its multipart
+        # encoder for a normal file handle is synchronous, which can raise:
+        # 'Attempted to send an sync request with an AsyncClient instance.'
+        # Run the ordinary multipart upload with a sync Client in a worker thread
+        # so the FastAPI event loop remains responsive.
+        def send_groq_request():
+            with httpx.Client(timeout=180) as client:
+                with audio.open('rb') as af:
+                    return client.post(
+                        'https://api.groq.com/openai/v1/audio/transcriptions',
+                        headers={'Authorization': f'Bearer {api_key}'},
+                        data=data,
+                        files={'file': ('clipkilat-audio.mp3', af, 'audio/mpeg')}
+                    )
+        response = await asyncio.to_thread(send_groq_request)
         if response.status_code==401: raise HTTPException(502,'API key Groq tidak valid. Periksa GROQ_API_KEY di Railway Variables.')
         if response.status_code==429: raise HTTPException(429,'Kuota atau rate limit Groq tercapai. Coba lagi nanti.')
         if response.status_code>=400: raise HTTPException(502,'Layanan transkripsi menolak permintaan: '+response.text[:500])
@@ -148,7 +166,7 @@ async def analyze_video(video: UploadFile = File(...), language: str = Form('id'
                 if w and b>a: words.append({'start':a,'end':b,'word':w})
             except Exception: pass
         suggestions=rank_highlights(clean,clip_seconds,duration)
-        return {'ok':True,'version':'0.5.1','text':payload.get('text',''),'language':payload.get('language',language),'duration':duration,'segments':clean,'words':words,'suggestions':suggestions,'note':'Skor adalah pemeringkatan berbantuan transkrip, bukan prediksi viral.'}
+        return {'ok':True,'version':'0.5.2','text':payload.get('text',''),'language':payload.get('language',language),'duration':duration,'segments':clean,'words':words,'suggestions':suggestions,'note':'Skor adalah pemeringkatan berbantuan transkrip, bukan prediksi viral.'}
     except HTTPException: raise
     except httpx.TimeoutException: raise HTTPException(504,'Transkripsi melewati batas waktu. Coba video lebih pendek.')
     except Exception as e: raise HTTPException(500,'Analisis gagal: '+str(e)[:500])
@@ -272,11 +290,11 @@ def process_job(job_id: str, source: Path, clips: list, ratio: str, work: Path, 
 
 
 @app.get('/')
-def root(): return {'name':'ClipKilat AI Video Engine','version':'0.5.1','status':'ok'}
+def root(): return {'name':'ClipKilat AI Video Engine','version':'0.5.2','status':'ok'}
 
 @app.get('/health')
 def health():
-    return {'ok': True, 'version':'0.5.1', 'ffmpeg': shutil.which('ffmpeg') is not None, 'ffprobe': shutil.which('ffprobe') is not None,
+    return {'ok': True, 'version':'0.5.2', 'ffmpeg': shutil.which('ffmpeg') is not None, 'ffprobe': shutil.which('ffprobe') is not None,
             'limits': {'upload_mb': MAX_UPLOAD//(1024*1024), 'clips': MAX_CLIPS, 'total_clip_seconds': MAX_TOTAL_SECONDS, 'source_seconds': MAX_SOURCE_SECONDS}}
 
 @app.post('/api/jobs')

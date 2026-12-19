@@ -1,6 +1,9 @@
-# ClipKilat AI v0.5.1 — Subtitle Studio
+# ClipKilat AI v0.5.2 — Subtitle Studio
 
-## Fitur v0.5.1
+## Perbaikan v0.5.2
+- Memperbaiki unggahan multipart ke Groq: memakai HTTPX Client sinkron di worker thread agar tidak memicu error AsyncClient.
+
+## Fitur v0.5.2
 - Timestamp subtitle tingkat kata dan kalimat (`word` + `segment`) untuk editor dan mode karaoke.
 - FFmpeg burn-in dengan delapan preset style, ukuran, posisi, dan warna subtitle.
 - Preset Karaoke dibakar sebagai ASS dengan penyorotan progres kata; preset lainnya menggunakan styling subtitle FFmpeg.
@@ -16,7 +19,7 @@
 1. Buat API key di https://console.groq.com/keys.
 2. Railway → service `clipkilat-ai-backend` → Variables → New Variable.
 3. Name: `GROQ_API_KEY`; Value: API key Groq. Simpan sebagai variable Railway, jangan masukkan ke HTML/GitHub atau kirim ke chat.
-4. Redeploy service. `/health` harus menunjukkan version `0.5.1`.
+4. Redeploy service. `/health` harus menunjukkan version `0.5.2`.
 
 Groq Speech-to-Text docs: https://console.groq.com/docs/speech-to-text. Batas unggah audio untuk endpoint transkripsi yang didokumentasikan: 25 MB pada free tier; audio diekstrak dan dikompresi ke MP3 mono 16 kHz. Kuota/rate limit akun dapat berubah.
 
