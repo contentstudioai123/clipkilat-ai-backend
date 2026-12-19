@@ -14,7 +14,7 @@ MAX_TOTAL_SECONDS = int(os.getenv('MAX_TOTAL_SECONDS', '300'))
 MAX_SOURCE_SECONDS = int(os.getenv('MAX_SOURCE_SECONDS', '900'))
 JOB_TTL = int(os.getenv('JOB_TTL_SECONDS', '1800'))
 
-app = FastAPI(title='ClipKilat AI Video Engine', version='0.5.0')
+app = FastAPI(title='ClipKilat AI Video Engine', version='0.5.1')
 allowed = os.getenv('CORS_ORIGINS', '*').split(',')
 app.add_middleware(CORSMiddleware, allow_origins=allowed, allow_credentials=False, allow_methods=['GET','POST','OPTIONS'], allow_headers=['*'])
 
@@ -128,27 +128,101 @@ async def analyze_video(video: UploadFile = File(...), language: str = Form('id'
         run_cmd(['ffmpeg','-hide_banner','-loglevel','error','-y','-i',str(source),'-vn','-ac','1','-ar','16000','-b:a','48k',str(audio)],timeout=180)
         if not audio.exists() or audio.stat().st_size==0: raise HTTPException(400,'Audio tidak ditemukan pada video ini.')
         if audio.stat().st_size>25*1024*1024: raise HTTPException(413,'Audio hasil ekstraksi melebihi batas 25 MB API transkripsi. Gunakan video lebih pendek.')
-        data={'model':'whisper-large-v3-turbo','response_format':'verbose_json','temperature':'0','timestamp_granularities[]':'segment'}
-        if language!='auto': data['language']=language
+        data=[('model','whisper-large-v3-turbo'),('response_format','verbose_json'),('temperature','0'),('timestamp_granularities[]','segment'),('timestamp_granularities[]','word')]
+        if language!='auto': data.append(('language',language))
         async with httpx.AsyncClient(timeout=180) as client:
             with audio.open('rb') as af:
                 response=await client.post('https://api.groq.com/openai/v1/audio/transcriptions',headers={'Authorization':f'Bearer {api_key}'},data=data,files={'file':('clipkilat-audio.mp3',af,'audio/mpeg')})
         if response.status_code==401: raise HTTPException(502,'API key Groq tidak valid. Periksa GROQ_API_KEY di Railway Variables.')
         if response.status_code==429: raise HTTPException(429,'Kuota atau rate limit Groq tercapai. Coba lagi nanti.')
         if response.status_code>=400: raise HTTPException(502,'Layanan transkripsi menolak permintaan: '+response.text[:500])
-        payload=response.json(); segments=payload.get('segments') or []
+        payload=response.json(); segments=payload.get('segments') or []; raw_words=payload.get('words') or []
         clean=[]
-        for s in segments:
-            try: clean.append({'start':float(s.get('start',0)),'end':float(s.get('end',0)),'text':str(s.get('text','')).strip()})
+        for seg in segments:
+            try: clean.append({'start':float(seg.get('start',0)),'end':float(seg.get('end',0)),'text':str(seg.get('text','')).strip()})
+            except Exception: pass
+        words=[]
+        for word in raw_words:
+            try:
+                a=float(word.get('start',0)); b=float(word.get('end',0)); w=str(word.get('word','')).strip()
+                if w and b>a: words.append({'start':a,'end':b,'word':w})
             except Exception: pass
         suggestions=rank_highlights(clean,clip_seconds,duration)
-        return {'ok':True,'version':'0.5.0','text':payload.get('text',''),'language':payload.get('language',language),'duration':duration,'segments':clean,'suggestions':suggestions,'note':'Skor adalah pemeringkatan berbantuan transkrip, bukan prediksi viral.'}
+        return {'ok':True,'version':'0.5.1','text':payload.get('text',''),'language':payload.get('language',language),'duration':duration,'segments':clean,'words':words,'suggestions':suggestions,'note':'Skor adalah pemeringkatan berbantuan transkrip, bukan prediksi viral.'}
     except HTTPException: raise
     except httpx.TimeoutException: raise HTTPException(504,'Transkripsi melewati batas waktu. Coba video lebih pendek.')
     except Exception as e: raise HTTPException(500,'Analisis gagal: '+str(e)[:500])
     finally: shutil.rmtree(temp,ignore_errors=True)
 
-def process_job(job_id: str, source: Path, clips: list, ratio: str, work: Path, subtitles: list = None, burn_subtitles: bool = False):
+def ass_time(seconds: float) -> str:
+    cs=max(0, int(round(float(seconds)*100)))
+    h=cs//360000; cs%=360000; m=cs//6000; cs%=6000; sec=cs//100
+    return f'{h}:{m:02d}:{sec:02d}.{cs%100:02d}'
+
+
+def make_karaoke_ass(segments: list, words: list, offset: float, limit: float, size: str, position: str, color: str) -> str:
+    font_size={'small':26,'medium':32,'large':39}.get(size,32)
+    alignment={'bottom':2,'middle':5,'top':8}.get(position,2)
+    margin_v={'bottom':80,'middle':0,'top':80}.get(position,80)
+    colors={'white':'&H00FFFFFF','yellow':'&H0000FFFF','cyan':'&H00FFFF00','pink':'&H00FF66FF'}
+    highlight=colors.get(color,'&H0000FFFF')
+    lines=['[Script Info]','ScriptType: v4.00+','PlayResX: 720','PlayResY: 1280','ScaledBorderAndShadow: yes','',
+           '[V4+ Styles]',
+           'Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding',
+           f'Style: Default,DejaVu Sans,{font_size},{highlight},&H00FFFFFF,&H00000000,&H64000000,-1,0,1,3,1,{alignment},36,36,{margin_v},1','',
+           '[Events]','Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text']
+    for seg in segments:
+        a=float(seg.get('start',0)); b=float(seg.get('end',0))
+        if b<=offset or a>=limit: continue
+        selected=[]
+        for w in words:
+            wa=float(w.get('start',0)); wb=float(w.get('end',0)); mid=(wa+wb)/2
+            if mid>=a-.02 and mid<=b+.02 and wb>offset and wa<limit:
+                word=str(w.get('word',w.get('text',''))).strip()
+                if word: selected.append((max(0,wa-offset),max(0,wb-offset),word))
+        if not selected:
+            line_text=str(seg.get('text','')).strip()
+            if line_text:
+                safe=line_text.replace(chr(92),'／').replace('{','(').replace('}',')')
+                e=max(max(0,a-offset)+.25,min(b,limit)-offset)
+                lines.append(f'Dialogue: 0,{ass_time(max(0,a-offset))},{ass_time(e)},Default,,0,0,0,,{safe}')
+            continue
+        start=max(0,a-offset); end=max(start+.2,min(b,limit)-offset)
+        parts=[]; last=start
+        for wa,wb,word in selected:
+            word_start=max(start,wa); word_end=max(word_start+.01,min(end,wb))
+            centis=max(1,int(round((word_end-last)*100)))
+            safe=word.replace(chr(92),'／').replace('{','(').replace('}',')')
+            parts.append(f'{{\\k{centis}}}{safe} ')
+            last=word_end
+        lines.append(f'Dialogue: 0,{ass_time(start)},{ass_time(end)},Default,,0,0,0,,{"".join(parts).strip()}')
+    return '\n'.join(lines)+'\n'
+
+
+def subtitle_force_style(style: str, size: str, position: str, color: str) -> str:
+    presets = {
+        'karaoke': {'FontName':'DejaVu Sans','Bold':'1','Outline':'3','Shadow':'1','BorderStyle':'1'},
+        'tiktok': {'FontName':'DejaVu Sans','Bold':'1','Outline':'3','Shadow':'1','BorderStyle':'1'},
+        'minimal': {'FontName':'DejaVu Sans','Bold':'0','Outline':'2','Shadow':'1','BorderStyle':'1'},
+        'cinematic': {'FontName':'DejaVu Serif','Bold':'0','Outline':'2','Shadow':'1','BorderStyle':'1'},
+        'box': {'FontName':'DejaVu Sans','Bold':'1','Outline':'0','Shadow':'0','BorderStyle':'3','BackColour':'&H8008101F'},
+        'neon': {'FontName':'DejaVu Sans','Bold':'1','Outline':'3','Shadow':'2','BorderStyle':'1','OutlineColour':'&H00804000'},
+        'classic': {'FontName':'DejaVu Sans','Bold':'0','Outline':'2','Shadow':'0','BorderStyle':'1'},
+        'compact': {'FontName':'DejaVu Sans','Bold':'1','Outline':'2','Shadow':'1','BorderStyle':'1'}
+    }
+    sizes = {'small':15, 'medium':19, 'large':23}
+    positions = {'bottom':(2,70), 'middle':(5,0), 'top':(8,70)}
+    colors = {'white':'&H00FFFFFF', 'yellow':'&H0000FFFF', 'cyan':'&H00FFFF00', 'pink':'&H00FF66FF'}
+    if style not in presets: style='minimal'
+    if size not in sizes: size='medium'
+    if position not in positions: position='bottom'
+    if color not in colors: color='white'
+    values = dict(presets[style])
+    values.update({'FontSize':str(sizes[size]), 'PrimaryColour':colors[color], 'OutlineColour':values.get('OutlineColour','&H00000000'), 'Alignment':str(positions[position][0]), 'MarginV':str(positions[position][1])})
+    return ','.join(f'{k}={v}' for k,v in values.items())
+
+
+def process_job(job_id: str, source: Path, clips: list, ratio: str, work: Path, subtitles: list = None, burn_subtitles: bool = False, subtitle_style: str = 'minimal', subtitle_size: str = 'medium', subtitle_position: str = 'bottom', subtitle_color: str = 'white', subtitle_words: list = None):
     global active_jobs
     try:
         with lock: jobs[job_id]['status'] = 'processing'; jobs[job_id]['message'] = 'Menyiapkan FFmpeg…'
@@ -170,7 +244,13 @@ def process_job(job_id: str, source: Path, clips: list, ratio: str, work: Path, 
                 subtitle_path.write_text(make_srt(subtitles, start, end), encoding='utf-8')
             vf = video_filter(ratio)
             if has_subs and burn_subtitles:
-                vf += f",subtitles={subtitle_path}:force_style='FontName=DejaVu Sans,FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=90'"
+                render_subtitle_path = subtitle_path
+                if subtitle_style == 'karaoke' and subtitle_words:
+                    render_subtitle_path = work / f'clipkilat-{i:02d}.ass'
+                    render_subtitle_path.write_text(make_karaoke_ass(subtitles, subtitle_words, start, end, subtitle_size, subtitle_position, subtitle_color), encoding='utf-8')
+                    vf += f",subtitles={render_subtitle_path}"
+                else:
+                    vf += f",subtitles={render_subtitle_path}:force_style='{subtitle_force_style(subtitle_style, subtitle_size, subtitle_position, subtitle_color)}'"
             args = ['ffmpeg','-hide_banner','-loglevel','error','-y','-ss',f'{start:.3f}','-i',str(source),'-t',f'{(end-start):.3f}','-map','0:v:0','-map','0:a?','-vf',vf,'-c:v','libx264','-preset','veryfast','-threads','1','-crf','23','-pix_fmt','yuv420p','-c:a','aac','-b:a','128k','-movflags','+faststart','-avoid_negative_ts','make_zero',str(out)]
             run_cmd(args, timeout=max(180, int((end-start)*20)))
             if not out.exists() or out.stat().st_size < 2048:
@@ -192,15 +272,15 @@ def process_job(job_id: str, source: Path, clips: list, ratio: str, work: Path, 
 
 
 @app.get('/')
-def root(): return {'name':'ClipKilat AI Video Engine','version':'0.5.0','status':'ok'}
+def root(): return {'name':'ClipKilat AI Video Engine','version':'0.5.1','status':'ok'}
 
 @app.get('/health')
 def health():
-    return {'ok': True, 'version':'0.5.0', 'ffmpeg': shutil.which('ffmpeg') is not None, 'ffprobe': shutil.which('ffprobe') is not None,
+    return {'ok': True, 'version':'0.5.1', 'ffmpeg': shutil.which('ffmpeg') is not None, 'ffprobe': shutil.which('ffprobe') is not None,
             'limits': {'upload_mb': MAX_UPLOAD//(1024*1024), 'clips': MAX_CLIPS, 'total_clip_seconds': MAX_TOTAL_SECONDS, 'source_seconds': MAX_SOURCE_SECONDS}}
 
 @app.post('/api/jobs')
-async def create_job(request: Request, background: BackgroundTasks, video: UploadFile = File(...), clips: str = Form(...), ratio: str = Form('vertical'), subtitles: str = Form(''), burn_subtitles: str = Form('false')):
+async def create_job(request: Request, background: BackgroundTasks, video: UploadFile = File(...), clips: str = Form(...), ratio: str = Form('vertical'), subtitles: str = Form(''), burn_subtitles: str = Form('false'), subtitle_style: str = Form('minimal'), subtitle_size: str = Form('medium'), subtitle_position: str = Form('bottom'), subtitle_color: str = Form('white'), subtitle_words: str = Form('')):
     global active_jobs
     client_ip = request.client.host if request.client else 'unknown'
     now = time.time()
@@ -209,6 +289,8 @@ async def create_job(request: Request, background: BackgroundTasks, video: Uploa
         if len(recent) >= 4: raise HTTPException(429, 'Batas 4 proses per jam untuk uji coba gratis tercapai.')
         if active_jobs >= 1: raise HTTPException(429, 'Server sedang memproses video lain. Coba lagi setelah proses selesai.')
     if ratio not in ('vertical','square','original'): raise HTTPException(400, 'Rasio tidak valid.')
+    if subtitle_style not in ('karaoke','tiktok','minimal','cinematic','box','neon','classic','compact'): raise HTTPException(400, 'Style subtitle tidak valid.')
+    if subtitle_size not in ('small','medium','large') or subtitle_position not in ('bottom','middle','top') or subtitle_color not in ('white','yellow','cyan','pink'): raise HTTPException(400, 'Pengaturan subtitle tidak valid.')
     try: clip_list = json.loads(clips)
     except Exception: raise HTTPException(400, 'Data klip tidak valid.')
     if not isinstance(clip_list, list) or not clip_list or len(clip_list) > MAX_CLIPS:
@@ -226,6 +308,11 @@ async def create_job(request: Request, background: BackgroundTasks, video: Uploa
         try: subtitle_list=json.loads(subtitles)
         except Exception: raise HTTPException(400,'Data subtitle tidak valid.')
         if not isinstance(subtitle_list,list) or len(subtitle_list)>20000: raise HTTPException(400,'Data subtitle terlalu besar.')
+    word_list=[]
+    if subtitle_words:
+        try: word_list=json.loads(subtitle_words)
+        except Exception: raise HTTPException(400,'Data timestamp kata tidak valid.')
+        if not isinstance(word_list,list) or len(word_list)>50000: raise HTTPException(400,'Data timestamp kata terlalu besar.')
     burn=burn_subtitles.lower() in ('true','1','yes')
     job_id = uuid.uuid4().hex[:16]
     work = APP_DIR / job_id; work.mkdir(parents=True, exist_ok=False)
@@ -247,7 +334,7 @@ async def create_job(request: Request, background: BackgroundTasks, video: Uploa
         jobs[job_id] = {'status':'queued','progress':0,'message':'Video diterima. Menunggu mesin FFmpeg…','created':now,'work':str(work)}
         ip_history[client_ip] = recent + [now]
         active_jobs += 1
-    background.add_task(process_job, job_id, source, clean, ratio, work, subtitle_list, burn)
+    background.add_task(process_job, job_id, source, clean, ratio, work, subtitle_list, burn, subtitle_style, subtitle_size, subtitle_position, subtitle_color, word_list)
     return {'job_id':job_id, 'status':'queued'}
 
 @app.get('/api/jobs/{job_id}')
